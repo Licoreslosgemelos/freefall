@@ -1,0 +1,54 @@
+name: Windows GUI installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["gui-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Pruebas de la ventana
+        run: |
+          python -m pip install --disable-pip-version-check -e ".[dev,voice]"
+          python -m pytest -p no:cacheprovider tests/test_gui.py
+
+      - name: Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Construir el instalador
+        run: powershell -ExecutionPolicy Bypass -File packaging\windows-gui\build.ps1 -Python python
+
+      - name: Instalar en silencio y comprobar
+        run: |
+          $setup = Get-ChildItem dist\Freefall-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER" -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Freefall\Freefall.exe"
+          if (-not (Test-Path $exe)) { throw "no se instalo Freefall.exe" }
+          & "$env:LOCALAPPDATA\Programs\Freefall\freefall-cli.exe" --version
+          $p = Start-Process $exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "Freefall.exe se cerro al abrirse (codigo $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Start-Process "$env:LOCALAPPDATA\Programs\Freefall\unins000.exe" -ArgumentList "/VERYSILENT" -Wait
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-Windows-Setup
+          path: dist/Freefall-Setup-*.exe
+          if-no-files-found: error
