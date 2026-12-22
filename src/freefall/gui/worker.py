@@ -21,8 +21,32 @@ import os
 import signal
 import sys
 import threading
+import time
 
 PREFIX = "@@freefall "
+RETRY_WAITS_S = (3.0, 8.0, 15.0)
+
+
+def is_busy_error(exc: BaseException) -> bool:
+    """Saturación o límite temporal del proveedor (vale la pena reintentar)."""
+    text = str(exc).lower()
+    return any(t in text for t in ("503", "429", "high demand", "overloaded", "rate limit", "unavailable"))
+
+
+def friendly_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    low = text.lower()
+    if "getaddrinfo" in low or "connecterror" in low or "name resolution" in low:
+        return "Sin conexión a internet (no se pudo contactar al servicio). " + text
+    if "503" in low or "high demand" in low:
+        return "El modelo está saturado ahora mismo; prueba en unos minutos u otro modelo en Ajustes. " + text
+    if "429" in low:
+        return "Llegaste al límite de uso del proveedor; espera un poco. " + text
+    if "401" in low or "403" in low:
+        return "La clave no es válida para este proveedor; revísala en Ajustes > Modelo. " + text
+    return text
+
+
 CONFIRM_TIMEOUT_S = 60.0
 
 
@@ -141,11 +165,17 @@ def cmd_transcribe(argv: list[str]) -> int:
         if why:
             emit("transcript_error", error=why)
             return 2
-    try:
-        text = asyncio.run(_transcribe(a.wav, a.stt, a.stt_language))
-    except Exception as exc:
-        emit("transcript_error", error=f"{type(exc).__name__}: {exc}")
-        return 1
+    text = None
+    for attempt, wait in enumerate((*RETRY_WAITS_S, None), 1):
+        try:
+            text = asyncio.run(_transcribe(a.wav, a.stt, a.stt_language))
+            break
+        except Exception as exc:
+            if wait is None or not is_busy_error(exc):
+                emit("transcript_error", error=friendly_error(exc))
+                return 1
+            emit("retry", message=f"El servicio de voz está saturado; reintento {attempt} en {wait:g} s…")
+            time.sleep(wait)
     emit("transcript", text=text)
     return 0
 

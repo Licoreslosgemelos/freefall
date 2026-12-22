@@ -58,6 +58,25 @@ MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 _TS = re.compile(r"^\[\s*\d+\.\d+\]\s*")
 
 
+def explain_result(low: str) -> str | None:
+    """Una explicación en español del motivo más común de un fallo."""
+    if "503" in low or "high demand" in low:
+        return "El modelo está saturado (no es tu equipo). Reintenta en unos minutos o cambia de modelo en Ajustes."
+    if "429" in low:
+        return "Llegaste al límite de uso gratis del proveedor. Espera un rato o activa la facturación."
+    if "401" in low or "403" in low:
+        return "La clave no corresponde a este proveedor o no es válida. Revísala en Ajustes > Modelo."
+    if "404" in low and "not found" in low:
+        return "El proveedor no tiene ese modelo. Revisa el nombre en Ajustes > Modelo (en Ollama: ollama pull)."
+    if "getaddrinfo" in low or "connecterror" in low or "connection refused" in low:
+        return "No hay conexión con el proveedor. Revisa internet (o que Ollama esté abierto)."
+    if "timeout" in low:
+        return (
+            "Se acabó el tiempo de la tarea. Si el modelo es local (Ollama), puede ser demasiado lento en este equipo."
+        )
+    return None
+
+
 def local_speech_ready() -> bool:
     try:
         from ..audio import local_speech
@@ -115,64 +134,111 @@ class MicButton(tk.Canvas):
 
 
 class Overlay(tk.Toplevel):
-    """Pastilla flotante mientras la ventana está oculta: estado y Detener.
-    No aparece en las capturas que ve el agente."""
+    """Pastilla flotante mientras la ventana está oculta: estado y Detener, y
+    las confirmaciones de seguridad.
+
+    Nunca se activa ni quita el foco a la aplicación en la que trabaja el
+    agente (en Windows, WS_EX_NOACTIVATE), y no aparece en sus capturas. Se
+    queda siempre abierta fuera de la pantalla y se mueve a la vista cuando
+    hace falta: mostrarla con deiconify la activaría."""
+
+    PARK = "+-3000+-3000"
 
     def __init__(self, master: "App"):
         super().__init__(master.root)
         self.app = master
-        self.withdraw()
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        self.configure(bg=PANEL)
-        frame = tk.Frame(self, bg=PANEL, padx=14, pady=8)
-        frame.pack()
-        self.dot = tk.Canvas(frame, width=12, height=12, bg=PANEL, highlightthickness=0)
+        self.configure(bg=PANEL, highlightthickness=2, highlightbackground=PANEL)
+        self.geometry(self.PARK)
+        self.frame = tk.Frame(self, bg=PANEL, padx=14, pady=8)
+        self.frame.pack()
+        top = tk.Frame(self.frame, bg=PANEL)
+        top.pack(fill="x")
+        self.dot = tk.Canvas(top, width=12, height=12, bg=PANEL, highlightthickness=0)
         self.dot.pack(side="left", padx=(0, 8))
-        self.label = tk.Label(frame, text="", bg=PANEL, fg=TEXT, font=(FONT, 10))
+        self.label = tk.Label(top, text="", bg=PANEL, fg=TEXT, font=(FONT, 10), justify="left", wraplength=520)
         self.label.pack(side="left")
-        self.button = tk.Button(
-            frame,
+        btn = {"relief": "flat", "font": (FONT, 9, "bold"), "cursor": "hand2", "padx": 10}
+        # Modo estado
+        self.status_btns = tk.Frame(top, bg=PANEL)
+        tk.Button(
+            self.status_btns,
             text="Detener",
             command=master.stop_all,
             bg=DANGER,
             fg="white",
             activebackground="#c13a3e",
             activeforeground="white",
-            relief="flat",
-            padx=10,
-            font=(FONT, 9, "bold"),
-            cursor="hand2",
+            **btn,
+        ).pack(side="left", padx=(12, 0))
+        tk.Button(self.status_btns, text="Mostrar", command=master.show_window, bg=FIELD, fg=TEXT, **btn).pack(
+            side="left", padx=(6, 0)
         )
-        self.button.pack(side="left", padx=(12, 0))
+        # Modo confirmación
+        self.confirm_box = tk.Frame(self.frame, bg=PANEL)
+        self.confirm_text = tk.Label(
+            self.confirm_box, text="", bg=PANEL, fg=TEXT, font=(FONT, 10), justify="left", wraplength=520
+        )
+        self.confirm_text.pack(anchor="w", pady=(6, 6))
+        row = tk.Frame(self.confirm_box, bg=PANEL)
+        row.pack(anchor="w")
         tk.Button(
-            frame,
-            text="Mostrar",
-            command=master.show_window,
-            bg=FIELD,
-            fg=TEXT,
-            relief="flat",
-            padx=8,
-            font=(FONT, 9),
-            cursor="hand2",
-        ).pack(side="left", padx=(6, 0))
-        self._excluded = False
+            row, text="Sí, permitir (F9)", command=lambda: master.answer_confirm(True), bg=OK, fg="#0b2a1c", **btn
+        ).pack(side="left")
+        tk.Button(
+            row,
+            text="No (F10)",
+            command=lambda: master.answer_confirm(False),
+            bg=DANGER,
+            fg="white",
+            **btn,
+        ).pack(side="left", padx=(8, 0))
+        tk.Label(
+            self.confirm_box,
+            text="Usa F9 o F10: con el ratón Freefall se pausa unos segundos.",
+            bg=PANEL,
+            fg=MUTED,
+            font=(FONT, 8),
+        ).pack(anchor="w", pady=(6, 0))
+        self.status_btns.pack(side="left")
+        self.visible = False
+        self.update_idletasks()
+        winsys.make_no_activate(self)
+        winsys.exclude_from_capture(self)
 
-    def show(self, text: str, color: str = ACCENT) -> None:
-        self.label.configure(text=text)
-        self.dot.delete("all")
-        self.dot.create_oval(1, 1, 11, 11, fill=color, outline="")
+    def _place(self) -> None:
         self.update_idletasks()
         w = self.winfo_reqwidth()
         x = (self.winfo_screenwidth() - w) // 2
         self.geometry(f"+{x}+12")
-        self.deiconify()
-        self.lift()
-        if not self._excluded:
-            self._excluded = winsys.exclude_from_capture(self)
+        self.visible = True
+
+    def show(self, text: str, color: str = ACCENT) -> None:
+        self.confirm_box.pack_forget()
+        self.status_btns.pack(side="left")
+        self.configure(highlightbackground=PANEL)
+        self.label.configure(text=text)
+        self.dot.delete("all")
+        self.dot.create_oval(1, 1, 11, 11, fill=color, outline="")
+        self._place()
+
+    def show_confirm(self, text: str, reason: str) -> None:
+        self.status_btns.pack_forget()
+        self.label.configure(text="Freefall pide permiso")
+        self.dot.delete("all")
+        self.dot.create_oval(1, 1, 11, 11, fill="#f5a524", outline="")
+        self.confirm_text.configure(text=f"{text}\nMotivo: {reason}")
+        self.confirm_box.pack(fill="x")
+        self.configure(highlightbackground="#f5a524")
+        self._place()
 
     def hide(self) -> None:
-        self.withdraw()
+        self.geometry(self.PARK)
+        self.visible = False
+
+    def winfo_viewable(self) -> bool:  # type: ignore[override]
+        return self.visible
 
 
 class App:
@@ -206,6 +272,8 @@ class App:
         self.hotkey: winsys.GlobalHotkey | None = None
         self.settings_window: SettingsWindow | None = None
         self.wav_path = Path(tempfile.gettempdir()) / "freefall-voz.wav"
+        self.pending_confirm: tuple[int, str] | None = None
+        self.confirm_keys: winsys.GlobalHotkey | None = None
 
         self._style()
         self._build()
@@ -567,6 +635,10 @@ class App:
         elif low.startswith(("note:", "provider=", "freefall ")):
             tag = "muted"
         self.write(text, tag)
+        if low.startswith("result: error") or low.startswith("result: timeout"):
+            hint = explain_result(low)
+            if hint:
+                self.write("→ " + hint, "err")
 
     def on_control(self, data: dict) -> None:
         kind = data.get("type")
@@ -584,32 +656,63 @@ class App:
             self.write(f"🎤 {text}", "me")
             if self.settings.run_after_voice:
                 self.root.after(150, lambda: self.start_task(text))
+        elif kind == "confirm_closed":
+            if self.pending_confirm and self.pending_confirm[0] == int(data.get("id", -1)):
+                self.answer_confirm(False)
+        elif kind == "retry":
+            self.write(f"{data.get('message')}", "muted")
         elif kind == "transcript_error":
             self.overlay.hide()
             self.write(f"No se pudo transcribir: {data.get('error')}", "err")
 
     def ask_confirm(self, data: dict) -> None:
+        """Confirmación sin activar ninguna ventana: la pastilla flotante y las
+        teclas F9 (sí) / F10 (no). Las teclas pulsadas mientras la pregunta está
+        abierta no cuentan como que el usuario toma el control."""
+        if self.pending_confirm is not None:  # una anterior sin responder: no
+            self.answer_confirm(False)
         cid = int(data.get("id", 0))
-        was_hidden = self.root.state() == "iconic"
-        if was_hidden:
-            self.show_window()
-        self.root.attributes("-topmost", True)
-        ok = messagebox.askyesno(
-            "Freefall pide permiso",
-            f"Freefall quiere hacer esto:\n\n{data.get('text')}\n\nMotivo: {data.get('reason')}\n\n"
-            "¿Lo permites? (Sin respuesta en 60 s se cancela.)",
-            icon="warning",
-            parent=self.root,
-        )
-        self.root.attributes("-topmost", False)
+        self.pending_confirm = (cid, str(data.get("text")))
+        self.overlay.show_confirm(str(data.get("text")), str(data.get("reason")))
+        self.write(f"? permiso pedido: {data.get('text')} (F9 = sí, F10 = no)", "muted")
+        if winsys.IS_WINDOWS:
+            self.confirm_keys = winsys.GlobalHotkey(
+                "F9/F10",
+                lambda name: self.root.after(0, self.answer_confirm, name == "F9"),
+                keys=winsys.CONFIRM_KEYS,
+            )
+            if not self.confirm_keys.start():
+                self.write(f"F9/F10 no disponibles ({self.confirm_keys.error}); usa los botones.", "err")
+                self.confirm_keys = None
+        timeout_ms = int(float(data.get("timeout", 60)) * 1000)
+        self.root.after(timeout_ms, lambda: self._confirm_timeout(cid))
+
+    def answer_confirm(self, ok: bool) -> None:
+        if self.pending_confirm is None:
+            return
+        cid, text = self.pending_confirm
+        self.pending_confirm = None
+        if self.confirm_keys:
+            self.confirm_keys.stop()
+            self.confirm_keys = None
         if self.task and self.task.running:
             self.task.answer(cid, ok)
-        self.write(("✔ permitido: " if ok else "✖ no permitido: ") + str(data.get("text")), "ok" if ok else "err")
-        if was_hidden and self.task and self.task.running:
-            self.root.iconify()
+            self.overlay.show("Freefall está trabajando…  (Esc dos veces para parar)")
+        else:
+            self.overlay.hide()
+        self.write(("✔ permitido: " if ok else "✖ no permitido: ") + text, "ok" if ok else "err")
+
+    def _confirm_timeout(self, cid: int) -> None:
+        if self.pending_confirm and self.pending_confirm[0] == cid:
+            self.answer_confirm(False)
 
     def on_exit(self, tag: str, code: int) -> None:
         if tag == "run":
+            if self.pending_confirm is not None:
+                self.pending_confirm = None
+                if self.confirm_keys:
+                    self.confirm_keys.stop()
+                    self.confirm_keys = None
             self.run_btn.state(["!disabled"])
             self.stop_btn.state(["disabled"])
             self.mic.set_state("idle")

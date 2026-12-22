@@ -154,3 +154,42 @@ def test_worker_command_source_vs_frozen(monkeypatch):
     assert worker_command(["run"])[1:3] == ["-m", "freefall.gui.worker"]
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     assert worker_command(["run"]) == [sys.executable, "--worker", "run"]
+
+
+def test_voice_follows_the_chosen_gemini_model():
+    s = S.Settings(vendor="gemini", model="gemini-4-hydrogen")
+    assert S.resolve_stt(s, {"gemini": "k"}, local_ready=False) == "gemini:gemini-4-hydrogen"
+    s = S.Settings(vendor="gemini")
+    assert S.resolve_stt(s, {"gemini": "k"}, local_ready=False) == "gemini:gemini-3.1-flash-lite"
+
+
+def test_busy_errors_and_friendly_text():
+    from freefall.gui.worker import friendly_error, is_busy_error
+
+    assert is_busy_error(RuntimeError("STT HTTP 503: This model is currently experiencing high demand"))
+    assert is_busy_error(RuntimeError("HTTP 429 rate limit"))
+    assert not is_busy_error(RuntimeError("HTTP 401 bad key"))
+    assert "Sin conexión" in friendly_error(OSError("[Errno 11001] getaddrinfo failed"))
+    assert "clave" in friendly_error(RuntimeError("HTTP 401"))
+
+
+def test_transcribe_retries_when_busy(tmp_path, monkeypatch, capsys):
+    from freefall.audio.sources import write_wav
+    from freefall.gui import worker
+
+    wav = tmp_path / "v.wav"
+    write_wav(wav, b"\x00\x10" * 16000, 16000)
+    calls = []
+
+    async def flaky(path, spec, lang):
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("STT HTTP 503: high demand")
+        return "hola"
+
+    monkeypatch.setattr(worker, "_transcribe", flaky)
+    monkeypatch.setattr(worker, "RETRY_WAITS_S", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    assert worker.cmd_transcribe(["--stt", "gemini:x", str(wav)]) == 0
+    out = capsys.readouterr().out
+    assert len(calls) == 3 and '"retry"' in out and '"text": "hola"' in out

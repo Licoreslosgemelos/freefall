@@ -158,7 +158,10 @@ def resolve_stt(settings: Settings, keys: dict[str, str], local_ready: bool) -> 
     if keys.get("openai"):
         return "openai:gpt-4o-mini-transcribe"
     if keys.get("gemini"):
-        return "gemini:gemini-3.1-flash-lite"
+        # El mismo modelo de Gemini elegido en Ajustes: si uno está saturado,
+        # cambiarlo arregla la voz y las tareas a la vez.
+        model = settings.model.strip() if settings.vendor == "gemini" and settings.model.strip() else ""
+        return f"gemini:{model or 'gemini-3.1-flash-lite'}"
     return None
 
 
